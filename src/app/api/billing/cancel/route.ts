@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
+import { createSupabaseAdminClient } from '@/lib/supabase/admin'
+import { todayInSaoPaulo } from '@/lib/payments/webhook-helpers'
 import { getPaymentProvider, getSubscriptionIdColumn } from '@/lib/payments'
 import { logAuditEvent } from '@/lib/audit'
 import { checkRateLimit, getClientIp, buildRateLimitKey } from '@/lib/rate-limit'
@@ -85,10 +87,20 @@ export async function POST(request: Request) {
 
     const provider = getPaymentProvider()
 
+    // plan, subscription_status e asaas_subscription_id são protegidos pelo trigger
+    // prevent_profile_privilege_escalation: só o service role consegue gravá-los.
+    const admin = createSupabaseAdminClient()
+    if (!admin) {
+      return NextResponse.json(
+        { error: 'Cancelamento indisponível no momento. Tente novamente mais tarde.' },
+        { status: 503 }
+      )
+    }
+
     if (cancel_immediately) {
       await provider.cancelSubscription(subscriptionId, true)
 
-      await supabase
+      const { error: updateError } = await admin
         .from('profiles')
         .update({
           subscription_status: 'canceled',
@@ -96,6 +108,13 @@ export async function POST(request: Request) {
           [subIdCol]: null,
         })
         .eq('id', user.id)
+
+      if (updateError) {
+        console.error('Cancel: assinatura removida no Asaas, mas o perfil não foi atualizado:', updateError.message)
+        return NextResponse.json({ error: 'Erro ao atualizar o plano.' }, { status: 500 })
+      }
+
+      await admin.from('billing_access').delete().eq('user_id', user.id)
 
       void logAuditEvent({
         userId: user.id,
@@ -112,7 +131,28 @@ export async function POST(request: Request) {
       })
     }
 
+    // Cancelar no fim do período: guarda até quando o Pro já está pago, antes de
+    // inativar no Asaas (o webhook SUBSCRIPTION_INACTIVATED consulta essa data e o
+    // pg_cron rebaixa para Free quando ela passar).
+    const current = await provider.getSubscription(subscriptionId)
+    const proAccessUntil = current?.currentPeriodEnd
+      ? current.currentPeriodEnd.toISOString().slice(0, 10)
+      : todayInSaoPaulo()
+
+    const { error: accessError } = await admin
+      .from('billing_access')
+      .upsert({ user_id: user.id, pro_access_until: proAccessUntil, updated_at: new Date().toISOString() })
+    if (accessError) {
+      console.error('Cancel: não foi possível salvar o fim do período:', accessError.message)
+      return NextResponse.json({ error: 'Erro ao agendar o cancelamento.' }, { status: 500 })
+    }
+
     await provider.cancelSubscription(subscriptionId, false)
+
+    await admin
+      .from('profiles')
+      .update({ subscription_status: 'canceled' })
+      .eq('id', user.id)
 
     void logAuditEvent({
       userId: user.id,

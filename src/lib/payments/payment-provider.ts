@@ -2,7 +2,15 @@
  * Interface abstrata para o provedor de pagamento (Asaas)
  */
 
-export type SubscriptionStatus = 'ACTIVE' | 'PENDING' | 'OVERDUE' | 'CANCELED'
+/**
+ * Status normalizado de assinatura.
+ * - ACTIVE: pagamento confirmado (libera o Pro)
+ * - PENDING: assinatura criada, ainda sem pagamento (NÃO libera o Pro)
+ * - OVERDUE: cobrança vencida sem pagamento (volta para Free)
+ * - CANCELED: assinatura removida, estorno ou chargeback (volta para Free)
+ * - INACTIVATED: assinatura inativada; mantém o Pro só até o fim do período já pago
+ */
+export type SubscriptionStatus = 'ACTIVE' | 'PENDING' | 'OVERDUE' | 'CANCELED' | 'INACTIVATED'
 
 export interface CreateCustomerInput {
   id: string
@@ -27,9 +35,14 @@ export interface CreateSubscriptionOutput {
 }
 
 export interface WebhookResult {
-  userId: string
+  /** userId do app, `email:...` quando só há correspondência por e-mail, ou null se não identificado */
+  userId: string | null
   status: SubscriptionStatus
   subscriptionId?: string
+  /** id do evento no gateway (usado para idempotência) */
+  eventId?: string
+  /** nome do evento original no gateway (ex.: PAYMENT_RECEIVED) */
+  eventType?: string
 }
 
 export interface PaymentProvider {

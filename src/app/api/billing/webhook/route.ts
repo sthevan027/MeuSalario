@@ -5,7 +5,11 @@ import type { PostgrestError } from '@supabase/supabase-js'
 import { getPaymentProvider, getSubscriptionIdColumn } from '@/lib/payments'
 import { createSupabaseAdminClient } from '@/lib/supabase/admin'
 import { captureException, captureMessage } from '@/lib/sentry'
-import { mapWebhookStatus, planFromWebhookStatus } from '@/lib/payments/webhook-helpers'
+import {
+  profileUpdateForWebhook,
+  todayInSaoPaulo,
+  webhookIdempotencyKey,
+} from '@/lib/payments/webhook-helpers'
 import { logAuditEvent } from '@/lib/audit'
 
 export const runtime = 'nodejs'
@@ -53,18 +57,22 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true, message: 'Evento não processado' })
     }
 
-    log('webhook.parsed', { status: result.status, subscriptionId: result.subscriptionId })
+    log('webhook.parsed', {
+      status: result.status,
+      eventType: result.eventType,
+      subscriptionId: result.subscriptionId,
+    })
 
     // ─── Idempotência ──────────────────────────────────────────────────────────
-    // Usa o subscriptionId + status como event_id único por evento de negócio.
-    // O ON CONFLICT ignora duplicatas silenciosamente.
-    const eventId = `${result.subscriptionId ?? 'no-sub'}:${result.status}:${result.userId}`
+    // Usa o id do evento do Asaas. Assim uma renovação (ou um pagamento depois de
+    // uma cobrança vencida) não é descartada como "duplicada".
+    const eventId = webhookIdempotencyKey(result)
     const { error: idempotencyError, data: idempotencyData } = await admin
       .from('webhook_events')
       .insert({
         provider: 'asaas',
         event_id: eventId,
-        event_type: result.status,
+        event_type: result.eventType ?? result.status,
         payload_hash: payloadHash,
         status: 'pending',
       })
@@ -100,43 +108,96 @@ export async function POST(request: Request) {
     }
     // ──────────────────────────────────────────────────────────────────────────
 
+    const subIdCol = getSubscriptionIdColumn()
     let userId = result.userId
 
-    if (userId.startsWith('email:')) {
+    if (userId?.startsWith('email:')) {
       const email = userId.replace(/^email:/, '')
       const { data: profile } = await admin
         .from('profiles')
         .select('id')
         .eq('email', email)
-        .single()
+        .maybeSingle()
+      userId = profile?.id ?? null
+    }
 
-      if (!profile?.id) {
-        log('webhook.user_not_found', { email })
-        captureMessage('Webhook: usuário não encontrado por email', 'warning', {
-          tags: { cid, area: 'billing_webhook' },
-          extra: { email },
-        })
-        // Marcar evento como skipped na tabela de idempotência
-        if (webhookEventRowId) {
-          await admin.from('webhook_events').update({ status: 'skipped' }).eq('id', webhookEventRowId)
-        }
-        return NextResponse.json({ received: true, message: 'Usuário não encontrado para email' })
+    // Último recurso: o perfil que já guarda esta assinatura.
+    if (!userId && result.subscriptionId) {
+      const { data: profile } = await admin
+        .from('profiles')
+        .select('id')
+        .eq(subIdCol, result.subscriptionId)
+        .maybeSingle()
+      userId = profile?.id ?? null
+    }
+
+    if (!userId) {
+      log('webhook.user_not_found', { subscriptionId: result.subscriptionId })
+      captureMessage('Webhook: usuário não encontrado', 'warning', {
+        tags: { cid, area: 'billing_webhook' },
+        extra: { subscriptionId: result.subscriptionId, eventType: result.eventType },
+      })
+      if (webhookEventRowId) {
+        await admin.from('webhook_events').update({ status: 'skipped' }).eq('id', webhookEventRowId)
       }
-      userId = profile.id
+      return NextResponse.json({ received: true, message: 'Usuário não encontrado' })
     }
 
-    const mappedStatus = mapWebhookStatus(result.status)
-    const plan = planFromWebhookStatus(mappedStatus)
-
-    const subIdCol = getSubscriptionIdColumn()
-
-    const updateData: Record<string, unknown> = {
-      subscription_status: mappedStatus,
-      plan,
+    // Eventos que tiram o Pro só valem para a assinatura atual do perfil.
+    // Evita que a remoção de uma assinatura antiga (ex.: troca de mensal para anual)
+    // derrube quem já pagou a nova.
+    const isDowngrade =
+      result.status === 'OVERDUE' || result.status === 'CANCELED' || result.status === 'INACTIVATED'
+    if (isDowngrade && result.subscriptionId) {
+      const { data: current } = await admin
+        .from('profiles')
+        .select(subIdCol)
+        .eq('id', userId)
+        .maybeSingle()
+      const currentSubId = (current as unknown as Record<string, string | null> | null)?.[subIdCol] ?? null
+      if (currentSubId && currentSubId !== result.subscriptionId) {
+        log('webhook.stale_subscription', { userId, subscriptionId: result.subscriptionId })
+        if (webhookEventRowId) {
+          await admin
+            .from('webhook_events')
+            .update({ status: 'processed', user_id: userId })
+            .eq('id', webhookEventRowId)
+        }
+        return NextResponse.json({ received: true, message: 'Assinatura antiga, ignorada.' })
+      }
     }
 
-    if (result.subscriptionId) {
+    // Fim do período já pago (gravado ao cancelar "no fim do período").
+    let proAccessUntil: string | null = null
+    if (result.status === 'INACTIVATED') {
+      const { data: access } = await admin
+        .from('billing_access')
+        .select('pro_access_until')
+        .eq('user_id', userId)
+        .maybeSingle()
+      proAccessUntil = (access?.pro_access_until as string | null | undefined) ?? null
+    }
+
+    const decision = profileUpdateForWebhook(result.status, proAccessUntil, todayInSaoPaulo())
+    const mappedStatus = decision.subscriptionStatus
+    const plan = decision.plan
+
+    const updateData: Record<string, unknown> = {}
+    if (plan) updateData.plan = plan
+    if (mappedStatus) updateData.subscription_status = mappedStatus
+    if (result.subscriptionId && result.status !== 'CANCELED') {
       updateData[subIdCol] = result.subscriptionId
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      if (webhookEventRowId) {
+        await admin
+          .from('webhook_events')
+          .update({ status: 'processed', user_id: userId })
+          .eq('id', webhookEventRowId)
+      }
+      log('webhook.processed', { userId, changed: false })
+      return NextResponse.json({ received: true, processed: true })
     }
 
     const { error: updateError } = await admin
@@ -157,6 +218,11 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Falha ao atualizar perfil' }, { status: 500 })
     }
 
+    // Pagamento confirmado: zera o "fim do período" de um cancelamento antigo.
+    if (result.status === 'ACTIVE') {
+      await admin.from('billing_access').delete().eq('user_id', userId)
+    }
+
     // Marcar evento como processado com sucesso (inclui userId resolvido)
     if (webhookEventRowId) {
       await admin
@@ -167,7 +233,7 @@ export async function POST(request: Request) {
 
     void logAuditEvent({
       userId,
-      action: `subscription.${mappedStatus.toLowerCase()}`,
+      action: `subscription.${(mappedStatus ?? 'unchanged').toLowerCase()}`,
       resource: 'subscription',
       resourceId: result.subscriptionId ?? undefined,
       metadata: { mappedStatus, plan, cid },

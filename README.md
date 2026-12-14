@@ -105,7 +105,10 @@ O MeuSalario usa o [Asaas](https://www.asaas.com/) como gateway de pagamentos, q
 2. Obtenha sua `ASAAS_API_KEY` no painel (Integrações > API)
 3. Configure o webhook no painel do Asaas apontando para:
    - `https://seu-dominio.com/api/billing/webhook`
-4. Eventos recomendados: `PAYMENT_RECEIVED`, `SUBSCRIPTION_CREATED`
+4. Eventos necessários: `PAYMENT_RECEIVED`, `PAYMENT_CONFIRMED`, `PAYMENT_OVERDUE`, `PAYMENT_REFUNDED`, `PAYMENT_CHARGEBACK_REQUESTED`, `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_INACTIVATED`, `SUBSCRIPTION_DELETED`
+   - Só pagamento confirmado (`PAYMENT_RECEIVED`/`PAYMENT_CONFIRMED`) libera o Pro; `SUBSCRIPTION_CREATED` apenas guarda o id da assinatura.
+   - Cobrança vencida, estorno, chargeback e assinatura removida voltam o perfil para Free.
+   - Cancelar "no fim do período" grava a data em `billing_access`; o job `expire-canceled-pro` (pg_cron, migração `20261214000000_billing_access_period.sql`) rebaixa para Free depois dela.
 5. Defina o token do webhook em `ASAAS_WEBHOOK_TOKEN`
 6. Configure `ASAAS_SANDBOX=true` para desenvolvimento, `false` para produção
 

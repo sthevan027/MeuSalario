@@ -62,7 +62,13 @@ export default async function ContaPage() {
           <div>
             <div className="text-xs text-slate-400">Status</div>
             <div className="text-sm text-white">
-              {profile.subscription_status === 'active' ? '✓ Ativo' : 'Sem assinatura'}
+              {profile.subscription_status === 'active'
+                ? '✓ Ativo'
+                : profile.subscription_status === 'canceled' && profile.plan === 'pro'
+                  ? 'Cancelada, Pro até o fim do período pago'
+                  : profile.subscription_status === 'past_due'
+                    ? 'Pagamento pendente'
+                    : 'Sem assinatura'}
             </div>
           </div>
           {profile.plan !== 'pro' && (
