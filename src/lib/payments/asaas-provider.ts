@@ -100,6 +100,10 @@ interface AsaasSubscription {
   status: 'ACTIVE' | 'EXPIRED' | 'INACTIVE'
   nextDueDate: string
   cycle: string
+  customer?: string
+  externalReference?: string | null
+  paymentLink?: string | null
+  deleted?: boolean
 }
 
 interface AsaasPayment {
@@ -110,10 +114,16 @@ interface AsaasPayment {
 }
 
 interface AsaasWebhookEvent {
+  id?: string
   event: string
   payment?: AsaasPayment
   subscription?: AsaasSubscription
 }
+
+/** Eventos de cobrança que confirmam o pagamento (libera o Pro). */
+const PAYMENT_PAID_EVENTS = new Set(['PAYMENT_RECEIVED', 'PAYMENT_CONFIRMED'])
+/** Eventos de cobrança que tiram o Pro (estorno, chargeback). */
+const PAYMENT_LOST_EVENTS = new Set(['PAYMENT_REFUNDED', 'PAYMENT_CHARGEBACK_REQUESTED'])
 
 async function asaasRequest<T>(
   path: string,
@@ -153,11 +163,74 @@ export async function resolveUserIdForAsaasPayment(
     if (!customer?.email) return null
     return `email:${customer.email}`
   }
-  const sub = await asaasRequest<{ externalReference?: string }>(`/subscriptions/${subId}`)
+  const sub = await asaasRequest<{ externalReference?: string; paymentLink?: string | null }>(
+    `/subscriptions/${subId}`
+  )
   if (sub.externalReference) return sub.externalReference
+  const fromLink = await resolveUserIdFromPaymentLink(sub.paymentLink)
+  if (fromLink) return fromLink
   const customer = await asaasRequest<{ email?: string }>(`/customers/${paymentDetail.customer}`)
   if (!customer?.email) return null
   return `email:${customer.email}`
+}
+
+/**
+ * Assinaturas criadas por Payment Link nem sempre herdam o externalReference do link.
+ * Como o checkout cria um link por usuário (externalReference = userId), o link resolve o usuário.
+ */
+async function resolveUserIdFromPaymentLink(paymentLinkId?: string | null): Promise<string | null> {
+  if (!paymentLinkId) return null
+  try {
+    const link = await asaasRequest<{ externalReference?: string | null }>(
+      `/paymentLinks/${paymentLinkId}`
+    )
+    return link.externalReference || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve o userId a partir do objeto de assinatura do webhook.
+ * Ordem: externalReference do payload → assinatura na API (se não foi removida) →
+ * Payment Link → e-mail do cliente. Retorna null se nada identificar o usuário
+ * (o webhook ainda tenta pelo asaas_subscription_id salvo no perfil).
+ */
+export async function resolveUserIdForAsaasSubscription(
+  sub: Pick<AsaasSubscription, 'id' | 'externalReference' | 'paymentLink' | 'customer' | 'deleted'>
+): Promise<string | null> {
+  if (sub.externalReference) return sub.externalReference
+
+  let paymentLink = sub.paymentLink ?? null
+  let customerId = sub.customer ?? null
+
+  if (!sub.deleted) {
+    try {
+      const detail = await asaasRequest<{
+        externalReference?: string | null
+        paymentLink?: string | null
+        customer?: string
+      }>(`/subscriptions/${sub.id}`)
+      if (detail.externalReference) return detail.externalReference
+      paymentLink = paymentLink ?? detail.paymentLink ?? null
+      customerId = customerId ?? detail.customer ?? null
+    } catch {
+      // segue com o que veio no payload
+    }
+  }
+
+  const fromLink = await resolveUserIdFromPaymentLink(paymentLink)
+  if (fromLink) return fromLink
+
+  if (customerId) {
+    try {
+      const customer = await asaasRequest<{ email?: string }>(`/customers/${customerId}`)
+      if (customer?.email) return `email:${customer.email}`
+    } catch {
+      // sem e-mail
+    }
+  }
+  return null
 }
 
 export async function getAsaasPaymentStatus(paymentId: string): Promise<string | null> {
@@ -275,37 +348,50 @@ export class AsaasProvider implements PaymentProvider {
 
     const body = typeof payload === 'string' ? payload : payload.toString()
     const event: AsaasWebhookEvent = JSON.parse(body)
+    const eventId = typeof event.id === 'string' && event.id ? event.id : undefined
+    const eventType = event.event
 
-    // PAYMENT_RECEIVED = pagamento confirmado (assinatura ou cobrança única)
-    if (event.event === 'PAYMENT_RECEIVED' && event.payment) {
+    // ─── Eventos de cobrança ─────────────────────────────────────────────────
+    // Só PAYMENT_RECEIVED/PAYMENT_CONFIRMED liberam o Pro. Vencida, estorno e
+    // chargeback tiram o Pro. Cobranças avulsas (sem assinatura) são ignoradas.
+    const isPaymentEvent =
+      PAYMENT_PAID_EVENTS.has(eventType) ||
+      PAYMENT_LOST_EVENTS.has(eventType) ||
+      eventType === 'PAYMENT_OVERDUE'
+
+    if (isPaymentEvent && event.payment) {
       const payment = event.payment
       const userId = await resolveUserIdForAsaasPayment(payment.id, payment.subscription)
-      if (!userId) return null
 
       const paymentDetail = await asaasRequest<{ subscription?: string }>(`/payments/${payment.id}`)
       const subId = paymentDetail.subscription || payment.subscription
       if (!subId) return null
 
-      return {
-        userId,
-        status: 'ACTIVE',
-        subscriptionId: subId,
-      }
+      const status: SubscriptionStatus = PAYMENT_PAID_EVENTS.has(eventType)
+        ? 'ACTIVE'
+        : eventType === 'PAYMENT_OVERDUE'
+          ? 'OVERDUE'
+          : 'CANCELED'
+
+      return { userId, status, subscriptionId: subId, eventId, eventType }
     }
 
-    // SUBSCRIPTION_CREATED - assinatura criada (pode ter externalReference)
-    if (event.event === 'SUBSCRIPTION_CREATED' && event.subscription) {
+    // ─── Eventos de assinatura ───────────────────────────────────────────────
+    // SUBSCRIPTION_CREATED chega com status ACTIVE antes de qualquer pagamento:
+    // vira PENDING (só guarda o id da assinatura, não libera o Pro).
+    if (event.subscription) {
       const sub = event.subscription
-      const subDetail = await asaasRequest<{ externalReference?: string }>(
-        `/subscriptions/${sub.id}`
-      )
-      const userId = subDetail.externalReference
-      if (!userId) return null
-      return {
-        userId,
-        status: toSubscriptionStatus(sub.status),
-        subscriptionId: sub.id,
-      }
+      let status: SubscriptionStatus | null = null
+      if (eventType === 'SUBSCRIPTION_CREATED') status = 'PENDING'
+      else if (eventType === 'SUBSCRIPTION_INACTIVATED') status = 'INACTIVATED'
+      else if (eventType === 'SUBSCRIPTION_DELETED') status = 'CANCELED'
+      if (!status) return null
+
+      const userId = await resolveUserIdForAsaasSubscription({
+        ...sub,
+        deleted: sub.deleted || eventType === 'SUBSCRIPTION_DELETED',
+      })
+      return { userId, status, subscriptionId: sub.id, eventId, eventType }
     }
 
     return null

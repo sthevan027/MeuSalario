@@ -226,6 +226,7 @@ describe('AsaasProvider.handleWebhook', () => {
 
     const provider = new AsaasProvider()
     const payload = JSON.stringify({
+      id: 'evt_recv_1',
       event: 'PAYMENT_RECEIVED',
       payment: { id: 'pay_1', subscription: 'sub_1', customer: 'cus_1', status: 'RECEIVED' },
     })
@@ -236,10 +237,60 @@ describe('AsaasProvider.handleWebhook', () => {
       userId: 'user-uuid-123',
       status: 'ACTIVE',
       subscriptionId: 'sub_1',
+      eventId: 'evt_recv_1',
+      eventType: 'PAYMENT_RECEIVED',
     })
   })
 
-  it('processa SUBSCRIPTION_CREATED com externalReference', async () => {
+  it('processa PAYMENT_CONFIRMED (cartão) como ACTIVE', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    vi.stubGlobal('fetch', mockFetch([
+      { body: { customer: 'cus_1', subscription: 'sub_1' } },
+      { body: { externalReference: 'user-uuid-123' } },
+      { body: { subscription: 'sub_1' } },
+    ]))
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({ event: 'PAYMENT_CONFIRMED', payment: { id: 'pay_1', subscription: 'sub_1', customer: 'cus_1', status: 'CONFIRMED' } }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result?.status).toBe('ACTIVE')
+  })
+
+  it('processa PAYMENT_OVERDUE como OVERDUE', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    vi.stubGlobal('fetch', mockFetch([
+      { body: { customer: 'cus_1', subscription: 'sub_1' } },
+      { body: { externalReference: 'user-uuid-123' } },
+      { body: { subscription: 'sub_1' } },
+    ]))
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({ event: 'PAYMENT_OVERDUE', payment: { id: 'pay_1', subscription: 'sub_1', customer: 'cus_1', status: 'OVERDUE' } }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result).toMatchObject({ userId: 'user-uuid-123', status: 'OVERDUE', subscriptionId: 'sub_1' })
+  })
+
+  it('processa PAYMENT_REFUNDED como CANCELED', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    vi.stubGlobal('fetch', mockFetch([
+      { body: { customer: 'cus_1', subscription: 'sub_1' } },
+      { body: { externalReference: 'user-uuid-123' } },
+      { body: { subscription: 'sub_1' } },
+    ]))
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({ event: 'PAYMENT_REFUNDED', payment: { id: 'pay_1', subscription: 'sub_1', customer: 'cus_1', status: 'REFUNDED' } }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result?.status).toBe('CANCELED')
+  })
+
+  it('SUBSCRIPTION_CREATED vira PENDING (não libera o Pro antes de pagar)', async () => {
     process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
     const fetch = mockFetch([
       { body: { externalReference: 'user-uuid-456' } },
@@ -248,6 +299,7 @@ describe('AsaasProvider.handleWebhook', () => {
 
     const provider = new AsaasProvider()
     const payload = JSON.stringify({
+      id: 'evt_sub_2',
       event: 'SUBSCRIPTION_CREATED',
       subscription: { id: 'sub_2', status: 'ACTIVE', nextDueDate: '2026-07-01', cycle: 'MONTHLY' },
     })
@@ -256,22 +308,78 @@ describe('AsaasProvider.handleWebhook', () => {
     const result = await provider.handleWebhook(payload, headers)
     expect(result).toEqual({
       userId: 'user-uuid-456',
-      status: 'ACTIVE',
+      status: 'PENDING',
       subscriptionId: 'sub_2',
+      eventId: 'evt_sub_2',
+      eventType: 'SUBSCRIPTION_CREATED',
     })
   })
 
-  it('retorna null para eventos desconhecidos', async () => {
+  it('SUBSCRIPTION_CREATED usa o externalReference do payment link quando a assinatura não tem', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    const fetch = mockFetch([
+      // GET /subscriptions/sub_3 sem externalReference
+      { body: { paymentLink: 'pl_1', customer: 'cus_9' } },
+      // GET /paymentLinks/pl_1
+      { body: { externalReference: 'user-from-link' } },
+    ])
+    vi.stubGlobal('fetch', fetch)
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({
+        event: 'SUBSCRIPTION_CREATED',
+        subscription: { id: 'sub_3', status: 'ACTIVE', nextDueDate: '2026-07-01', cycle: 'MONTHLY' },
+      }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result).toMatchObject({ userId: 'user-from-link', status: 'PENDING', subscriptionId: 'sub_3' })
+  })
+
+  it('SUBSCRIPTION_INACTIVATED vira INACTIVATED', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    vi.stubGlobal('fetch', mockFetch([{ body: {} }]))
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({
+        event: 'SUBSCRIPTION_INACTIVATED',
+        subscription: { id: 'sub_4', status: 'INACTIVE', nextDueDate: '2026-07-01', cycle: 'MONTHLY', externalReference: 'user-4' },
+      }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result).toMatchObject({ userId: 'user-4', status: 'INACTIVATED', subscriptionId: 'sub_4' })
+  })
+
+  it('SUBSCRIPTION_DELETED vira CANCELED sem consultar a assinatura removida', async () => {
+    process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
+    const fetch = mockFetch([{ body: { email: 'pessoa@test.com' } }])
+    vi.stubGlobal('fetch', fetch)
+
+    const provider = new AsaasProvider()
+    const result = await provider.handleWebhook(
+      JSON.stringify({
+        event: 'SUBSCRIPTION_DELETED',
+        subscription: { id: 'sub_5', status: 'INACTIVE', nextDueDate: '2026-07-01', cycle: 'MONTHLY', customer: 'cus_5', deleted: true },
+      }),
+      new Headers({ 'asaas-access-token': 'valid-token' })
+    )
+    expect(result).toMatchObject({ userId: 'email:pessoa@test.com', status: 'CANCELED', subscriptionId: 'sub_5' })
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('retorna null para eventos não tratados', async () => {
     process.env.ASAAS_WEBHOOK_TOKEN = 'valid-token'
     vi.stubGlobal('fetch', vi.fn())
 
     const provider = new AsaasProvider()
     const headers = new Headers({ 'asaas-access-token': 'valid-token' })
-    const result = await provider.handleWebhook(
-      JSON.stringify({ event: 'PAYMENT_OVERDUE' }),
-      headers
-    )
-    expect(result).toBeNull()
+    expect(
+      await provider.handleWebhook(JSON.stringify({ event: 'PAYMENT_CREATED', payment: { id: 'pay_x', customer: 'cus_1', status: 'PENDING' } }), headers)
+    ).toBeNull()
+    expect(
+      await provider.handleWebhook(JSON.stringify({ event: 'PAYMENT_OVERDUE' }), headers)
+    ).toBeNull()
   })
 })
 
@@ -331,6 +439,18 @@ describe('resolveUserIdForAsaasPayment', () => {
 
     const result = await resolveUserIdForAsaasPayment('pay_1')
     expect(result).toBe('user-uuid-789')
+  })
+
+  it('resolve via payment link quando a subscription não tem externalReference', async () => {
+    const fetch = mockFetch([
+      { body: { customer: 'cus_1', subscription: 'sub_1' } },
+      { body: { paymentLink: 'pl_1' } },
+      { body: { externalReference: 'user-from-link' } },
+    ])
+    vi.stubGlobal('fetch', fetch)
+
+    const result = await resolveUserIdForAsaasPayment('pay_1')
+    expect(result).toBe('user-from-link')
   })
 
   it('resolve via email quando não há subscription', async () => {

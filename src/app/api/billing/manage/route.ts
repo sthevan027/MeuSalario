@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
+import { createSupabaseAdminClient } from '@/lib/supabase/admin'
 import {
   getPaymentProvider,
   getSubscriptionIdColumn,
@@ -166,10 +167,14 @@ export async function POST(request: Request) {
         baseUrl,
       })
 
-      await supabase
-        .from('profiles')
-        .update({ [subIdCol]: null })
-        .eq('id', user.id)
+      // asaas_subscription_id é protegido pelo trigger; grava com o service role.
+      const admin = createSupabaseAdminClient()
+      if (admin) {
+        await admin
+          .from('profiles')
+          .update({ [subIdCol]: null })
+          .eq('id', user.id)
+      }
 
       return NextResponse.json({
         success: true,

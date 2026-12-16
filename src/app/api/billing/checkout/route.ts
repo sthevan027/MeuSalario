@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
+import { createSupabaseAdminClient } from '@/lib/supabase/admin'
 import { getPaymentProvider, getCustomerIdColumn } from '@/lib/payments'
 import {
   applyAsaasCustomerReceiptOnlyNotifications,
@@ -95,10 +96,20 @@ export async function POST(request: Request) {
           email: user.email || '',
         })
         customerId = newCustomerId
-        await supabase
-          .from('profiles')
-          .update({ [customerIdCol]: customerId })
-          .eq('id', user.id)
+        // asaas_customer_id é protegido pelo trigger prevent_profile_privilege_escalation:
+        // o próprio usuário não pode gravá-lo, então a gravação usa o service role.
+        const admin = createSupabaseAdminClient()
+        if (admin) {
+          const { error: saveError } = await admin
+            .from('profiles')
+            .update({ [customerIdCol]: customerId })
+            .eq('id', user.id)
+          if (saveError) {
+            console.warn('Checkout: não foi possível salvar asaas_customer_id:', saveError.message)
+          }
+        } else {
+          console.warn('Checkout: SUPABASE_SERVICE_ROLE_KEY ausente; asaas_customer_id não foi salvo.')
+        }
       } catch {
         // Payment Link cria cliente no fluxo hospedado
       }
