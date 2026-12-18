@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { captureException } from '@/lib/sentry'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
 import { parsePlanMoney } from '@/lib/billing/plan-price'
 
@@ -36,7 +37,8 @@ export async function GET() {
       savingsReais: monthly > 0 ? Number((monthly * 12 - yearly).toFixed(2)) : 0,
     })
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Erro ao buscar preços.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Não devolve error.message ao navegador: pode trazer detalhes internos (Asaas, banco).
+    captureException(error, { tags: { area: 'billing_prices' } })
+    return NextResponse.json({ error: 'Erro ao buscar preços.' }, { status: 500 })
   }
 }

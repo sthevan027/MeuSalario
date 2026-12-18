@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { captureException } from '@/lib/sentry'
 import { z } from 'zod'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
 import { createSupabaseAdminClient } from '@/lib/supabase/admin'
@@ -169,7 +170,8 @@ export async function POST(request: Request) {
     })
   } catch (error: unknown) {
     console.error('Cancel subscription error:', error)
-    const message = error instanceof Error ? error.message : 'Erro ao cancelar assinatura.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Não devolve error.message ao navegador: pode trazer detalhes internos (Asaas, banco).
+    captureException(error, { tags: { area: 'billing_cancel' } })
+    return NextResponse.json({ error: 'Erro ao cancelar assinatura.' }, { status: 500 })
   }
 }

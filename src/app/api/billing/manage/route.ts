@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { captureException } from '@/lib/sentry'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
 import { createSupabaseAdminClient } from '@/lib/supabase/admin'
 import {
@@ -65,8 +66,9 @@ export async function GET() {
     })
   } catch (error: unknown) {
     console.error('Get subscription error:', error)
-    const message = error instanceof Error ? error.message : 'Erro ao buscar assinatura.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Não devolve error.message ao navegador: pode trazer detalhes internos (Asaas, banco).
+    captureException(error, { tags: { area: 'billing_manage' } })
+    return NextResponse.json({ error: 'Erro ao buscar assinatura.' }, { status: 500 })
   }
 }
 
@@ -186,7 +188,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Ação não implementada.' }, { status: 400 })
   } catch (error: unknown) {
     console.error('Manage subscription error:', error)
-    const message = error instanceof Error ? error.message : 'Erro ao gerenciar assinatura.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Não devolve error.message ao navegador: pode trazer detalhes internos (Asaas, banco).
+    captureException(error, { tags: { area: 'billing_manage' } })
+    return NextResponse.json({ error: 'Erro ao gerenciar assinatura.' }, { status: 500 })
   }
 }

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { captureException } from '@/lib/sentry'
 import { z } from 'zod'
 import { createSupabaseActionClient } from '@/lib/supabase/server'
 import { createSupabaseAdminClient } from '@/lib/supabase/admin'
@@ -159,7 +160,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ url: paymentLink })
   } catch (error: unknown) {
     console.error('Checkout error:', error)
-    const message = error instanceof Error ? error.message : 'Erro ao processar checkout.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Não devolve error.message ao navegador: pode trazer detalhes internos (Asaas, banco).
+    captureException(error, { tags: { area: 'billing_checkout' } })
+    return NextResponse.json({ error: 'Erro ao processar checkout.' }, { status: 500 })
   }
 }
